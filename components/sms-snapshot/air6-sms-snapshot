@@ -1,0 +1,50 @@
+#!/usr/bin/lua
+-- Fixed read-only query for the native app. No dialling, import, mutation or logging.
+local json=require("luci.jsonc")
+local function reply(status,data)
+    local ok,encoded=pcall(json.stringify,data)
+    if not ok or type(encoded)~="string" then status="500 Internal Server Error";encoded='{"ok":false}' end
+    io.write("Status: ",status,"\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nCross-Origin-Resource-Policy: same-origin\r\n\r\n",encoded)
+    os.exit(0)
+end
+local function reject(status) reply(status,{ok=false}) end
+if os.getenv("REQUEST_METHOD")~="GET" then reject("405 Method Not Allowed") end
+if (os.getenv("QUERY_STRING") or "")~="" then reject("400 Bad Request") end
+if (os.getenv("HTTP_ORIGIN") or "")~="" then reject("403 Forbidden") end
+if (os.getenv("HTTP_COOKIE") or "")=="" and (os.getenv("HTTP_X_AIR6_SESSION") or "")=="" then
+    reject("401 Unauthorized")
+end
+-- Reuse the firmware's own auth_status. Never implement a second token validator.
+-- The command is a constant. Cookies are inherited, never pasted into shell text.
+local function get(cmd,limit)
+    local child=io.popen(cmd,"r")
+    if not child then return nil end
+    local content=child:read(limit+1)
+    child:close()
+    if not content or #content>limit then return nil end
+    return content
+end
+local auth=get("REQUEST_METHOD=GET QUERY_STRING=action=auth_status CONTENT_LENGTH=0 /www/cgi-bin/air6-api </dev/null 2>/dev/null",8192)
+if not auth or not auth:match("^Status:%s*200%s") then reject("401 Unauthorized") end
+local payload=auth:match("\r?\n\r?\n(.*)$")
+local parsed,check=pcall(json.parse,payload or "")
+if not parsed or type(check)~="table" or check.ok~=true or check.passwordConfigured~=true or check.authenticated~=true then reject("401 Unauthorized") end
+-- No parameters from the client enter SQL. A sentinel distinguishes an empty
+-- database from an interrupted or failed query. Never run a schema migration.
+local raw=get([=[/usr/bin/sqlite3 -readonly -batch -noheader -list -bail /etc/wind/sms.db "SELECT id, hex(type), hex(phone), ifnull(timestamp,0), ifnull(read,0), hex(text) FROM sms ORDER BY timestamp DESC, id DESC LIMIT 100; SELECT 'FINISHED';" </dev/null 2>/dev/null]=],1048576)
+if not raw or not raw:match("FINISHED\n$") then reject("503 Service Unavailable") end
+local function unhex(s)
+    if #s%2~=0 then reject("503 Service Unavailable") end
+    return (s:gsub("%x%x",function(x) return string.char(tonumber(x,16)) end))
+end
+local rows={}
+for line in raw:gmatch("([^\n]+)\n") do
+    if line~="FINISHED" then
+        local id,t,p,s,r,body=line:match("^(%d+)|(%x*)|(%x*)|(%-?%d+)|([01])|(%x*)$")
+        if not id or tonumber(id)<1 or #rows>=100 then reject("503 Service Unavailable") end
+        local ts=tonumber(s)
+        if ts>1000000000000 then ts=math.floor(ts/1000) end
+        rows[#rows+1]={id=tonumber(id),type=unhex(t),phone=unhex(p),read=r=="1",timeStr=ts>0 and os.date("%Y-%m-%d %H:%M",ts) or "--",text=unhex(body)}
+    end
+end
+reply("200 OK",{ok=true,readOnly=true,messages=rows})
